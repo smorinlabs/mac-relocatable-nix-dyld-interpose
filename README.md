@@ -1,54 +1,73 @@
 # mac-relocatable-nix-dyld-interpose
 
-Runtime `/nix/store` path virtualization on macOS via `DYLD_INSERT_LIBRARIES` and Mach-O `__DATA,__interpose`.
+**Outcome:** Preloading a `__DATA,__interpose` shared library via `DYLD_INSERT_LIBRARIES` is the only unprivileged mechanism in this series that transparently redirects hardcoded `/nix/store` data-file reads, `dlopen` plugin loads, and internal `execv`/`execve` calls inside unmodified macOS binaries. However, it cannot work alone: `dyld` loads `LC_LOAD_DYLIB` dependencies before interposition hooks run, SIP-protected binaries such as `/bin/sh` strip `DYLD_INSERT_LIBRARIES` immediately, and XNU's kernel `#!` parser bypasses interposition unless `execve` rewrites `#!` lines in userspace.
 
-Part of the [`smorinlabs/mac-relocatable-nix`](https://github.com/smorinlabs/mac-relocatable-nix) experiment series.
+This repository is Experiment 3 of five in the [`smorinlabs/mac-relocatable-nix`](https://github.com/smorinlabs/mac-relocatable-nix) series, which tests whether Linux relocatable-Nix strategies work on macOS.
 
-## Inspiration
+## Inspiration and Context
 
-On Linux, unprivileged mount namespaces (`CLONE_NEWUSER` + `CLONE_NEWNS`) or syscall interception (`PRoot` / `seccomp_unotify`) let unmodified `/nix/store` binaries run from another root directory—preserving not just dynamic library loading, but also hardcoded `/nix/store/...` data files, `dlopen` plugins, and child `execve` calls.
+On Linux, unprivileged user and mount namespaces (`CLONE_NEWUSER` and `CLONE_NEWNS`) or syscall virtualization (`PRoot` via `ptrace`, or `seccomp` user notifications) virtualize the entire `/nix/store` path prefix. That fixes not only dynamic library loading, but also hardcoded `/nix/store/...` config files, plugin paths, and subprocess invocations inside unmodified binaries.
 
-Farid Zakaria highlights why Linux namespaces break inside nested sandboxes like Bazel and Buck2 ([*Nix needs relocatable binaries*](https://fzakaria.com/2026/06/21/nix-needs-relocatable-binaries), [*One store, two frontends*](https://fzakaria.com/2026/10/17/one-store-two-frontends)). On macOS, **unprivileged mount namespaces do not exist at all**, and `PRoot` does not exist. This experiment tests macOS's closest unprivileged userspace analog: `dyld` symbol interposition via `DYLD_INSERT_LIBRARIES`.
+Farid Zakaria explains in [*Nix needs relocatable binaries*](https://fzakaria.com/2026/06/21/nix-needs-relocatable-binaries) and [*One store, two frontends*](https://fzakaria.com/2026/10/17/one-store-two-frontends) why Linux namespaces break inside nested sandboxes such as Bazel and Buck2. On macOS, unprivileged mount namespaces and `PRoot` do not exist at all. This experiment evaluates macOS's closest unprivileged userspace analog: `dyld` (the macOS dynamic linker) symbol interposition via `DYLD_INSERT_LIBRARIES` (the environment variable that forces `dyld` to preload a `.dylib` into non-SIP processes).
 
-## Approach
+## How the Experiment Works
 
-`src/store_interpose.c` compiles to `libstore_interpose.dylib`, registering `__DATA,__interpose` hooks for `open`, `openat`, `fopen`, `stat`, `lstat`, `access`, `opendir`, `dlopen`, `execve`, `execv`, and `posix_spawn`. Any path beginning with `$NIX_RELOC_ORIG` (default `/nix/store`) is rewritten in memory to `$NIX_RELOC_ROOT` before forwarding to the real `libSystem` call.
+`src/store_interpose.c` compiles into `libstore_interpose.dylib`, which declares Mach-O `__DATA,__interpose` entries (the Darwin linker table that redirects imported `libSystem` calls at load time) for `open`, `openat`, `fopen`, `stat`, `lstat`, `access`, `opendir`, `dlopen`, `execve`, `execv`, and `posix_spawn`.
 
-An optional flag (`NIX_RELOC_INTERPOSE_SHEBANG=1`) also inspects `#!` lines inside interposed `execve`/`execv` calls so scripts launched from an interposed process rewrite their `/nix/store` interpreter path in userspace before invoking the kernel.
+Whenever an interposed function receives a path beginning with `NIX_RELOC_ORIG` (an environment variable defaulting to `/nix/store`), the hook replaces that prefix with `NIX_RELOC_ROOT` (the relocated store path) before forwarding the call to `libSystem`. When `NIX_RELOC_INTERPOSE_SHEBANG=1` is also set, the `execve` and `execv` hooks inspect the target file for a `#!` header and rewrite any store-prefixed interpreter path in userspace before calling the kernel.
 
-All real-Nix tests run under macOS Seatbelt (`sandbox-exec`) denying both `file-read*` and `process-exec*` on `/nix/store`.
+The diagram below shows where `DYLD_INSERT_LIBRARIES` intercepts paths and where it executes too late or gets stripped.
 
-## Running the Experiment
+```text
+Process launch
+  |
+  +--(1) Kernel #! parse (XNU) --------------> BYPASSES interposition (unless parent rewrote execve)
+  |
+  +--(2) SIP check (for /bin/sh, /usr/bin/*) -> STRIPS DYLD_INSERT_LIBRARIES & DYLD_LIBRARY_PATH
+  |
+  +--(3) dyld maps LC_LOAD_DYLIB -------------> RUNS BEFORE interposition (needs DYLD_LIBRARY_PATH or @loader_path)
+  |
+  +--(4) Runtime open/stat/dlopen/execve -----> INTERCEPTED by __DATA,__interpose -> rewritten to NIX_RELOC_ROOT
+```
+
+Reading: interposition covers stage 4 cleanly, but stages 1 through 3 remain outside its reach without additional mechanisms.
+
+## Prerequisites and Verification
+
+The experiment includes two test harnesses:
+
+- **Synthetic store fixture (`synthetic/run_synthetic.sh`):** Requires only macOS Xcode Command Line Tools (`clang`). It compiles a C binary with three hardcoded paths pointing into a deleted original store: a config file (`access`, `stat`, `fopen`), a runtime plugin (`dlopen`), and a helper executable (`execv`).
+- **Real Nix closure fixture (`real-nix/run_real_nix.sh`):** Additionally requires Nix and existing `jq` and `bash-interactive` packages in `/nix/store`. Every check runs under `sandbox-exec` (the macOS Seatbelt sandbox CLI) denying both `file-read*` and `process-exec*` on `/nix/store`.
+
+Run both harnesses with one command, or run either harness individually:
 
 ```bash
 ./run_all.sh
+./synthetic/run_synthetic.sh
+./real-nix/run_real_nix.sh
 ```
 
-Or run each harness individually:
-
-```bash
-./synthetic/run_synthetic.sh   # Requires only Xcode Command Line Tools (no Nix needed)
-./real-nix/run_real_nix.sh     # Copies jq and bash closures from local /nix/store
-```
+How success is observed: the command exits with status `0`, the baseline synthetic run fails all three hardcoded lookups, the interposed synthetic run passes all three, the `DYLD_INSERT_LIBRARIES`-only real `jq` check fails with `exit=134`, and the combined `DYLD_INSERT_LIBRARIES` plus `DYLD_LIBRARY_PATH` real `bash` and `jq` check prints `{"marker":"hello-from-relocated-data-file"}`.
 
 ## Observed Results
 
-Measured on **macOS 27.2.1** (`Darwin 27.2.0`, Apple Silicon `arm64`, `Nix 2.31.6`):
+All measurements below were observed on **macOS 27.2.1** (`Darwin 27.2.0`, Apple Silicon `arm64`, System Integrity Protection enabled, `Nix 2.31.6`). The table answers which path lookups `DYLD_INSERT_LIBRARIES` can and cannot virtualize on stock macOS.
 
-| Test Case | Outcome | Observed Detail |
-|---|---|---|
-| Synthetic baked `access`/`stat`/`fopen`, `dlopen`, and `execv` after deleting original store (no interposition) | **FAIL** | All three failed (`access=-1`, `dlopen=FAILED`, `child_exit=127`). |
-| Synthetic baked paths WITH `DYLD_INSERT_LIBRARIES` | **PASS** (`exit=0`) | Unmodified binary read its baked config (`secret_setting=relocated-ok`), `dlopen`ed its plugin, and `execv`ed its helper from the relocated store. |
-| Real `/nix/store` `jq` with `DYLD_INSERT_LIBRARIES` **alone** (no `DYLD_LIBRARY_PATH`) under `sandbox-exec` | **FAIL** (`exit=134`) | `dyld` resolves `LC_LOAD_DYLIB` before `__DATA,__interpose` hooks take effect, so initial library loading still requires `DYLD_LIBRARY_PATH` or `@loader_path`. |
-| Real `/nix/store` unmodified `bash` reading hardcoded `/nix/store/<jq>/reloc-marker.txt` AND executing hardcoded `/nix/store/<jq>/bin/jq` under `sandbox-exec` | **PASS** (`exit=0`) | Returned `{"marker":"hello-from-relocated-data-file"}` while `/nix/store` reads and execs were kernel-blocked. |
-| SIP boundary (`/bin/sh` child process) | **STRIPPED** | `/bin/sh` immediately cleared both `DYLD_INSERT_LIBRARIES` and `DYLD_LIBRARY_PATH` (`INSERT=STRIPPED LIB=STRIPPED`). |
-| Real `#!` script invoked from interposed `bash` (raw `execve` rewrite) under `sandbox-exec` | **FAIL** (`exit=126`) | XNU's kernel `#!` parser tried to exec `/nix/store/.../bin/bash` and hit `Operation not permitted`. |
-| Real `#!` script invoked from interposed `bash` with `NIX_RELOC_INTERPOSE_SHEBANG=1` under `sandbox-exec` | **PASS** (`exit=0`) | Userspace `#!` rewrite redirected interpreter to relocated `bash` (`shebang-worked`). Still does not cover `#!` scripts launched directly from an uninterposed or SIP parent. |
+| Test case | Expected | Observed outcome | Key evidence |
+|---|---|---|---|
+| Synthetic baked `access`/`stat`/`fopen`, `dlopen`, and `execv` after deleting original store (no interposition) | Fail | Fail | `access=-1`, `stat=-1`, `config_contents=FAILED`, `dlopen_result=FAILED`, `child_exit=127`. |
+| Synthetic baked paths with `DYLD_INSERT_LIBRARIES` | Pass | Pass (`exit=0`) | Unmodified binary read `secret_setting=relocated-ok`, loaded `loaded-via-interposed-dlopen`, and ran `child_helper=ok`. |
+| Real `/nix/store` `jq` with `DYLD_INSERT_LIBRARIES` alone (no `DYLD_LIBRARY_PATH`) under `sandbox-exec` | Fail | Fail (`exit=134`) | `dyld` attempted to map `/nix/store/.../libjq.1.dylib` before `__DATA,__interpose` hooks ran and aborted when Seatbelt blocked the read. |
+| Real `/nix/store` unmodified `bash` reading hardcoded `/nix/store/<jq>/reloc-marker.txt` and executing hardcoded `/nix/store/<jq>/bin/jq` under `sandbox-exec` (paired with `DYLD_LIBRARY_PATH`) | Pass | Pass (`exit=0`) | Printed `{"marker":"hello-from-relocated-data-file"}` while Seatbelt blocked all reads and execs on `/nix/store`. |
+| SIP boundary (`/bin/sh` spawned from interposed `bash`) | Stripped | Stripped | `/bin/sh` cleared both `DYLD_INSERT_LIBRARIES` and `DYLD_LIBRARY_PATH` (`INSERT=STRIPPED LIB=STRIPPED`). |
+| Real `#!` script invoked from interposed `bash` without userspace `#!` rewrite under `sandbox-exec` | Fail | Fail (`exit=126`) | XNU parsed `#!/nix/store/.../bin/bash` inside the kernel and returned `bad interpreter: Operation not permitted`. |
+| Real `#!` script invoked from interposed `bash` with `NIX_RELOC_INTERPOSE_SHEBANG=1` under `sandbox-exec` | Pass | Pass (`exit=0`) | Userspace `#!` rewrite redirected the interpreter to relocated `bash` and printed `shebang-worked`. |
 
-## Takeaways
+Reading: `DYLD_INSERT_LIBRARIES` uniquely solves hardcoded `/nix/store` data, `dlopen`, and child `execve` paths inside non-SIP processes, but cannot serve as a standalone relocation mechanism.
 
-- **Unique strength:** This is the **only** unprivileged macOS approach in the series that fixes hardcoded `/nix/store/...` **data files, `dlopen` paths, and internal `execve` calls** inside unmodified binaries—something neither `@loader_path` nor launchers alone can fix.
-- **Hard limits on macOS:**
-  1. Cannot replace `LC_LOAD_DYLIB` loading by itself—must be paired with `@loader_path` (Experiment 1) or `DYLD_LIBRARY_PATH` (Experiment 2).
-  2. Stripped immediately when crossing any SIP-protected binary (`/bin/sh`, `/usr/bin/env`, `/usr/bin/python3`) or hardened-runtime binary without `com.apple.security.cs.allow-dyld-environment-variables`.
-  3. Direct syscalls bypassing `libSystem` (e.g., Go binaries using raw `syscall` assembly rather than `libSystem` wrappers) bypass `DYLD_INSERT_LIBRARIES` interposition entirely.
+## Hard Limits and What Was Not Tested
+
+- **SIP and hardened runtime:** Any transition through a SIP-protected system binary (`/bin/sh`, `/usr/bin/env`, `/usr/bin/python3`) or a Hardened Runtime binary without the `com.apple.security.cs.allow-dyld-environment-variables` entitlement strips `DYLD_INSERT_LIBRARIES` permanently for that subtree.
+- **Direct syscalls:** Programs that issue raw kernel syscalls instead of calling `libSystem` wrappers (such as Go binaries using direct syscall assembly) bypass `__DATA,__interpose` completely; this was not tested directly with a Go binary here.
+- **Incomplete syscall surface:** `src/store_interpose.c` hooks 11 common calls (`open`, `openat`, `fopen`, `stat`, `lstat`, `access`, `opendir`, `dlopen`, `execve`, `execv`, `posix_spawn`); production virtualization would also need `readlink`, `realpath`, `chdir`, `faccessat`, and `fstatat`.
+- **Entry from outside the interposed tree:** `NIX_RELOC_INTERPOSE_SHEBANG=1` only helps when a `#!` script is launched by a parent that already has `libstore_interpose.dylib` loaded.
